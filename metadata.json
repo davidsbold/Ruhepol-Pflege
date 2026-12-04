@@ -1,0 +1,10 @@
+{
+  "name": "Remix Zuhause-Bleiben \u0026 Pflege-Guide Bayern",
+  "description": "Interaktiver Schritt-für-Schritt Pflege-Lotse für Bayern im Stil einer modernen Steuer-App: Höherstufung \u0026 Antrag, Dokumente \u0026 Notizen sowie Zuhause-Bleiben-Paket.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
