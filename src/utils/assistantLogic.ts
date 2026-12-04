@@ -426,7 +426,7 @@ export function buildMultiTurnContents(
             typeof turn.text === 'string' &&
             turn.text.trim().length > 0
         )
-        .slice(-12)
+        .slice(-6)
         .map((turn) => ({
           role: turn.role,
           parts: [{ text: turn.text.trim() }],

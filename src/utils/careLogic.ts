@@ -688,6 +688,33 @@ export interface CareCaseChatMessage {
   sources?: Array<{ title: string; uri: string }>;
 }
 
+export type LocalHelpCategoryId =
+  | 'alltagshilfe'
+  | 'pflegedienst'
+  | 'tagespflege'
+  | 'pflegeberatung';
+
+export type ContactedLocalServiceStatus =
+  | 'kapazitaet_frei'
+  | 'warteliste_rueckruf'
+  | 'keine_kapazitaet';
+
+export interface ContactedLocalServiceEntry {
+  id: string;
+  serviceName: string;
+  category: LocalHelpCategoryId;
+  categoryLabel: string;
+  budgetLabel: string;
+  plz: string;
+  address: string;
+  phone: string | null;
+  mapsUrl: string;
+  checkedQuestions: string[];
+  status: ContactedLocalServiceStatus;
+  notes: string;
+  contactedAt: string;
+}
+
 /**
  * EBENE 2: CareCase (Vollständig isolierter Pflegefall innerhalb eines Accounts)
  * Hält eigene Rolle, zugewiesene Pflegekasse (careFundId), Pflegegrad, NBA-Ergebnisse,
@@ -729,6 +756,7 @@ export interface CareProfile {
   notes: CareNoteItem[];
   homePackage: HomePackageConfig;
   chatHistory?: CareCaseChatMessage[];
+  contactedServices?: ContactedLocalServiceEntry[];
 }
 
 export interface CareCase extends CareProfile {
@@ -737,6 +765,7 @@ export interface CareCase extends CareProfile {
   careFundId: CareFundId;
   kassenId: KassenId;
   chatHistory: CareCaseChatMessage[];
+  contactedServices?: ContactedLocalServiceEntry[];
 }
 
 /**
@@ -2133,6 +2162,7 @@ export function normalizeCareCase(raw: CareProfile, fallbackRole: UserRole = 'ca
         ? raw.isDemoCase
         : raw.id === 'prof-hannelore' || raw.id === 'prof-franz' || resolvedLabel.toLowerCase().includes('beispiel'),
     chatHistory: Array.isArray(raw.chatHistory) ? raw.chatHistory : [],
+    contactedServices: Array.isArray(raw.contactedServices) ? raw.contactedServices : [],
   };
 }
 
@@ -3062,6 +3092,7 @@ export function updateCareCaseInAccount(
       ...updatedCase,
       displayLabel: updatedCase.displayLabel || updatedCase.name || existing?.displayLabel || 'Pflegefall',
       chatHistory: updatedCase.chatHistory ?? existing?.chatHistory ?? [],
+      contactedServices: updatedCase.contactedServices ?? existing?.contactedServices ?? [],
     },
     updatedCase.role || existing?.role || 'caregiver'
   );

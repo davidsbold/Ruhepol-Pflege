@@ -63,10 +63,28 @@ import {
   wipeAllUserData,
 } from '../services/storageService';
 import {
-  sendCareChatMessage,
-  parseAndSortCareEvent,
+  DEFAULT_CARE_GEMINI_MODEL,
+  GeminiServiceError,
+  MAX_CHAT_HISTORY_MESSAGES,
+  QUOTA_EXHAUSTED_MESSAGE,
+  QUOTA_EXHAUSTED_TITLE,
   anonymizeTextForGemini,
+  classifyGeminiUiError,
+  parseAndSortCareEvent,
+  sendCareChatMessage,
 } from '../services/geminiService';
+import {
+  LOCAL_HELP_CATEGORIES,
+  assertPlzSearchPrivacy,
+  buildGoogleMapsEmbedUrl,
+  buildGoogleMapsGroundingPrompt,
+  createManualLocalServiceHit,
+  extractPlzFromProfile,
+  findLocalServicesByPlz,
+  parseMapsGroundingItems,
+  sanitizeGroundingPhone,
+  saveContactedServiceToCase,
+} from '../services/localHelpService';
 
 test('modular KASSEN_CONFIG has BARMER Pflegekasse as active default and is extensible', () => {
   assert.equal(DEFAULT_KASSEN_ID, 'barmer');
@@ -621,15 +639,26 @@ test('geminiService enforces central AI firewall and PII anonymization', async (
   assert.equal(scrubbed.includes('12345678'), false);
   assert.equal(scrubbed.includes('A123456789'), false);
 
-  let capturedChatPayload: { question: string } | null = null;
+  let capturedChatPayload: {
+    model?: string;
+    question: string;
+    history?: Array<{ role: string; text: string }>;
+  } | null = null;
+  const tenHistoryTurns = Array.from({ length: 10 }, (_, idx) => ({
+    role: (idx % 2 === 0 ? 'user' : 'model') as 'user' | 'model',
+    text: `Nachricht Nummer ${idx + 1}`,
+  }));
+
   const chatRes = await sendCareChatMessage({
     question: rawWithPii,
     profile,
+    history: tenHistoryTurns,
     isMedicalDeviceZone: false,
     fetchImpl: (async (_url: unknown, init?: RequestInit) => {
       capturedChatPayload = JSON.parse(String(init?.body || '{}'));
       return {
         ok: true,
+        status: 200,
         json: async () => ({
           answer: '**Direkte Antwort:** Testantwort',
           sources: [],
@@ -640,10 +669,84 @@ test('geminiService enforces central AI firewall and PII anonymization', async (
 
   assert.ok(chatRes.answer.includes('Testantwort'));
   assert.ok(capturedChatPayload);
+  assert.equal(DEFAULT_CARE_GEMINI_MODEL, 'gemini-2.5-flash');
+  assert.equal((capturedChatPayload as { model?: string }).model, 'gemini-2.5-flash');
+  assert.equal(
+    (capturedChatPayload as { history?: unknown[] }).history?.length,
+    MAX_CHAT_HISTORY_MESSAGES
+  );
   assert.equal(
     (capturedChatPayload as { question: string }).question.includes('anna.test@example.com'),
     false
   );
+
+  // 3. Automatic 1-time silent retry on HTTP 429 / RESOURCE_EXHAUSTED
+  let retryAttempts = 0;
+  const retrySuccessRes = await sendCareChatMessage({
+    question: 'Verfällt mein 131-€-Entlastungsbetrag?',
+    profile,
+    retryDelayMs: 5,
+    fetchImpl: (async () => {
+      retryAttempts += 1;
+      if (retryAttempts === 1) {
+        return {
+          ok: false,
+          status: 429,
+          json: async () => ({
+            error: '{"error":{"code":429,"message":"You exceeded your current quota","status":"RESOURCE_EXHAUSTED"}}',
+          }),
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          answer: '**Direkte Antwort:** Nach einmaligem Retry erfolgreich.',
+          sources: [],
+        }),
+      } as Response;
+    }) as typeof fetch,
+  });
+  assert.equal(retryAttempts, 2);
+  assert.ok(retrySuccessRes.answer.includes('Nach einmaligem Retry erfolgreich.'));
+
+  // 4. If 429 persists after 1 retry, throws clean German GeminiServiceError (never raw JSON)
+  let persistent429Attempts = 0;
+  await assert.rejects(
+    async () => {
+      await sendCareChatMessage({
+        question: 'Was zählt beim MD-Gutachter?',
+        profile,
+        retryDelayMs: 5,
+        fetchImpl: (async () => {
+          persistent429Attempts += 1;
+          return {
+            ok: false,
+            status: 429,
+            json: async () => ({
+              error: '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}',
+            }),
+          } as Response;
+        }) as typeof fetch,
+      });
+    },
+    (err: unknown) => {
+      assert.ok(err instanceof GeminiServiceError);
+      assert.equal(err.isQuotaError, true);
+      assert.equal(err.title, QUOTA_EXHAUSTED_TITLE);
+      assert.equal(err.message, QUOTA_EXHAUSTED_MESSAGE);
+      assert.equal(err.message.includes('RESOURCE_EXHAUSTED'), false);
+      return true;
+    }
+  );
+  assert.equal(persistent429Attempts, 2);
+
+  const classifiedRawJson = classifyGeminiUiError(
+    new Error('{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}')
+  );
+  assert.equal(classifiedRawJson.isQuotaError, true);
+  assert.equal(classifiedRawJson.title, 'Kurze Verschnaufpause nötig');
+  assert.equal(classifiedRawJson.message.includes('{'), false);
 });
 
 test('3-step triage onboarding, 3-point value tour state, and phase companion signals work deterministically', () => {
@@ -727,10 +830,129 @@ test('3-step triage onboarding, 3-point value tour state, and phase companion si
   assert.equal(overwhelmedPhase.badgeLabel, 'Phase: Ein kleiner Anfang');
 });
 
+test('localHelpService: Art. 9 DSGVO privacy guard, Google Maps Grounding ITEM parser, groundingChunks linking, phone sanitization, 429 fallback, and Fach 5 persistence', async () => {
+  // 1. Extract PLZ and enforce Art. 9 DSGVO privacy (only 5-digit PLZ + neutral category)
+  assert.equal(extractPlzFromProfile('[80331 Musterort in Bayern]'), '80331');
+  assert.throws(() => assertPlzSearchPrivacy('803', 'alltagshilfe'), /5-stellige Postleitzahl/);
+  const privacyChecked = assertPlzSearchPrivacy('80331', 'alltagshilfe');
+  assert.equal(privacyChecked.cleanPlz, '80331');
+  assert.equal(privacyChecked.searchTerm, 'Alltagshilfe Seniorenbetreuung');
 
+  const embedUrl = buildGoogleMapsEmbedUrl('80331', privacyChecked.searchTerm);
+  assert.ok(embedUrl.includes('https://maps.google.com/maps?q='));
+  assert.ok(embedUrl.includes('output=embed'));
 
+  const groundingPrompt = buildGoogleMapsGroundingPrompt('80331', privacyChecked.searchTerm);
+  assert.ok(groundingPrompt.includes('ITEM | Name | Adresse | Telefon'));
 
+  // 2. Never invent phone numbers: placeholders or "In Google Maps ansehen" become null
+  assert.equal(sanitizeGroundingPhone('In Google Maps ansehen'), null);
+  assert.equal(sanitizeGroundingPhone('Telefonnummer in Google Maps prüfen'), null);
+  assert.equal(sanitizeGroundingPhone('012345678'), null);
+  assert.equal(sanitizeGroundingPhone('089 544970'), '089 544970');
 
+  // 3. Parse ITEM lines and link with groundingChunks (plus supplement from groundingChunks up to max 3)
+  const rawModelText = [
+    'ITEM | Caritas Sozialstation München Mitte | Landwehrstraße 26, 80336 München | 089 544970 | 4.8 | Häusliche Pflege und Alltagsbegleitung',
+    'ITEM | Nachbarschaftshilfe Altstadt e.V. | Tal 12, 80331 München | In Google Maps ansehen | 4,6 | Einkaufshilfe und stundenweise Betreuung',
+  ].join('\n');
 
+  const chunks = [
+    {
+      maps: {
+        title: 'Caritas Sozialstation München Mitte',
+        uri: 'https://maps.google.com/?cid=1111111111',
+      },
+    },
+    {
+      maps: {
+        title: 'Nachbarschaftshilfe Altstadt e.V.',
+        uri: 'https://maps.google.com/?cid=2222222222',
+      },
+    },
+    {
+      maps: {
+        title: 'Malteser Hilfsdienst München',
+        uri: 'https://maps.google.com/?cid=3333333333',
+      },
+    },
+  ];
 
+  const parsedHits = parseMapsGroundingItems(rawModelText, chunks, '80331', 'alltagshilfe');
+  assert.equal(parsedHits.length, 3);
+  assert.equal(parsedHits[0].name, 'Caritas Sozialstation München Mitte');
+  assert.equal(parsedHits[0].phone, '089 544970');
+  assert.equal(parsedHits[0].rating, '4,8');
+  assert.equal(parsedHits[0].mapsUrl, 'https://maps.google.com/?cid=1111111111');
 
+  // Second hit had "In Google Maps ansehen" -> phone must be null (never invented)
+  assert.equal(parsedHits[1].name, 'Nachbarschaftshilfe Altstadt e.V.');
+  assert.equal(parsedHits[1].phone, null);
+  assert.equal(parsedHits[1].mapsUrl, 'https://maps.google.com/?cid=2222222222');
+
+  // Third hit came directly from remaining groundingChunk
+  assert.equal(parsedHits[2].name, 'Malteser Hilfsdienst München');
+  assert.equal(parsedHits[2].phone, null);
+  assert.equal(parsedHits[2].mapsUrl, 'https://maps.google.com/?cid=3333333333');
+
+  // 4. Verify findLocalServicesByPlz sends ONLY { plz, category } and handles 429 fallback cleanly
+  let sentBody: Record<string, unknown> | null = null;
+  let attempts429 = 0;
+  const fallbackRes = await findLocalServicesByPlz('80331', 'pflegedienst', {
+    retryDelayMs: 5,
+    fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+      attempts429 += 1;
+      sentBody = JSON.parse(String(init?.body || '{}'));
+      return {
+        ok: false,
+        status: 429,
+        json: async () => ({ error: 'RESOURCE_EXHAUSTED' }),
+      } as Response;
+    }) as typeof fetch,
+  });
+
+  assert.equal(attempts429, 2); // 1 initial + 1 silent retry
+  assert.deepEqual(sentBody, { plz: '80331', category: 'pflegedienst' });
+  assert.equal(fallbackRes.isFallbackMode, true);
+  assert.ok(
+    fallbackRes.fallbackMessage?.includes(
+      'Die automatische Vorauswahl macht gerade eine kurze Pause'
+    )
+  );
+
+  // 5. Verify Step 4 saveContactedServiceToCase persists into contactedServices AND Fach 5 (documents + callLogs)
+  const state = createInitialAccountState({ autostart: true });
+  const baseCase = getActiveCareCase(state);
+  const manualService = createManualLocalServiceHit({
+    name: 'Diakonie Ambulante Pflege München',
+    address: 'Sendlinger Str. 10, 80331 München',
+    phone: '089 987654',
+    plz: '80331',
+    category: 'pflegedienst',
+  });
+
+  const savedCase = saveContactedServiceToCase(baseCase, {
+    service: manualService,
+    checkedQuestions: [LOCAL_HELP_CATEGORIES.pflegedienst.checklistQuestions[0]],
+    status: 'kapazitaet_frei',
+    notes: 'Erstbesuch am Dienstag um 10:00 Uhr vereinbart.',
+    dateFormatted: '04.12.2026',
+  });
+
+  assert.equal(savedCase.contactedServices?.length, 1);
+  assert.equal(savedCase.contactedServices?.[0].serviceName, 'Diakonie Ambulante Pflege München');
+  assert.equal(savedCase.contactedServices?.[0].status, 'kapazitaet_frei');
+
+  const fach5Doc = savedCase.documents.find(
+    (d) =>
+      d.folderId === 'fach_5_telefon_email_notizen' &&
+      d.title.includes('Diakonie Ambulante Pflege München')
+  );
+  assert.ok(fach5Doc);
+  assert.ok(fach5Doc.hint.includes('Erstbesuch am Dienstag um 10:00 Uhr vereinbart.'));
+
+  const fach5Call = savedCase.callLogs.find((c) =>
+    c.contactPartner.includes('Diakonie Ambulante Pflege München')
+  );
+  assert.ok(fach5Call);
+});

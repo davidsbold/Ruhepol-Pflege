@@ -1,20 +1,47 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   RefreshCw,
   Check,
   Euro,
   Info,
   X,
+  MapPin,
+  Phone,
+  ExternalLink,
+  Copy,
+  ArrowLeft,
+  ArrowRight,
+  Plus,
+  ShieldCheck,
+  FolderCheck,
+  Search,
+  Map,
 } from 'lucide-react';
 import {
   CARE_FUND_REGISTRY,
   CareGrade,
   CareGradeInputStatus,
   CareProfile,
+  ContactedLocalServiceStatus,
+  DocumentFolderId,
+  LocalHelpCategoryId,
   applySituationChangePreset,
   calculateBavarianBenefits,
   getCareFundConfig,
 } from '../utils/careLogic';
+import {
+  LOCAL_HELP_CATEGORIES,
+  LocalHelpSearchResult,
+  LocalServiceHit,
+  buildGoogleMapsDirectSearchUrl,
+  buildGoogleMapsEmbedUrl,
+  buildLocalServiceEmailTemplate,
+  createManualLocalServiceHit,
+  extractPlzFromProfile,
+  findLocalServicesByPlz,
+  getContactStatusLabel,
+  saveContactedServiceToCase,
+} from '../services/localHelpService';
 import { JargonInfo } from './JargonInfo';
 
 interface HomePackageModuleProps {
@@ -22,20 +49,82 @@ interface HomePackageModuleProps {
   coCaregiverViewMode: boolean;
   onUpdateProfile: (updated: CareProfile) => void;
   onBackToDashboard: () => void;
+  onNavigateToFolder?: (folderId: DocumentFolderId) => void;
 }
 
 export const HomePackageModule: React.FC<HomePackageModuleProps> = ({
   profile,
   coCaregiverViewMode,
   onUpdateProfile,
+  onNavigateToFolder,
 }) => {
   const [situationModalOpen, setSituationModalOpen] = useState(false);
   const [eventBanner, setEventBanner] = useState<string | null>(null);
 
+  // ==========================================================================
+  // 4-SCHRITTE-PLZ-HILFESUCHE (Google Maps Grounding + 2-Klick-Karte + Fach 5)
+  // ==========================================================================
+  const plzFinderRef = useRef<HTMLElement | null>(null);
+  const [plzStep, setPlzStep] = useState<1 | 2 | 3 | 4>(1);
+  const [plzInput, setPlzInput] = useState<string>(() =>
+    extractPlzFromProfile(profile.postalCodeCity)
+  );
+  const [plzError, setPlzError] = useState<string | null>(null);
+  const [selectedCategory, setSelectedCategory] =
+    useState<LocalHelpCategoryId>('alltagshilfe');
+
+  const [isSearchingMaps, setIsSearchingMaps] = useState(false);
+  const [searchResult, setSearchResult] = useState<LocalHelpSearchResult | null>(
+    null
+  );
+  const [showTwoClickMap, setShowTwoClickMap] = useState(false);
+  const [showManualEntryForm, setShowManualEntryForm] = useState(false);
+  const [manualName, setManualName] = useState('');
+  const [manualAddress, setManualAddress] = useState('');
+  const [manualPhone, setManualPhone] = useState('');
+  const [manualFormError, setManualFormError] = useState<string | null>(null);
+
+  // Schritt 4: Ausgewählter Dienst, 4-Punkte-Checkliste, E-Mail & Ergebnis
+  const [selectedService, setSelectedService] = useState<LocalServiceHit | null>(
+    null
+  );
+  const [checkedQuestions, setCheckedQuestions] = useState<string[]>([]);
+  const [contactStatus, setContactStatus] =
+    useState<ContactedLocalServiceStatus>('kapazitaet_frei');
+  const [contactNotes, setContactNotes] = useState('');
+  const [showEmailTemplate, setShowEmailTemplate] = useState(false);
+  const [emailCopied, setEmailCopied] = useState(false);
+  const [savedConfirmationMsg, setSavedConfirmationMsg] = useState<string | null>(
+    null
+  );
+
+  // Synchronisiere PLZ bei Fallwechsel
+  useEffect(() => {
+    setPlzInput(extractPlzFromProfile(profile.postalCodeCity));
+    setPlzStep(1);
+    setSearchResult(null);
+    setShowTwoClickMap(false);
+    setSelectedService(null);
+    setSavedConfirmationMsg(null);
+  }, [profile.id, profile.postalCodeCity]);
+
   const pkg = profile.homePackage;
   const summary = calculateBavarianBenefits(profile.currentCareGrade, pkg);
-  const fundId = profile.careFundId || getCareFundConfig(profile.kassenId || profile.insuranceProvider).careFundId;
+  const fundId =
+    profile.careFundId ||
+    getCareFundConfig(profile.kassenId || profile.insuranceProvider).careFundId;
   const kassenCfg = CARE_FUND_REGISTRY[fundId];
+
+  const activeCategoryMeta = LOCAL_HELP_CATEGORIES[selectedCategory];
+  const cleanPlzForUrls = /^\d{5}$/.test(plzInput.trim())
+    ? plzInput.trim()
+    : extractPlzFromProfile(profile.postalCodeCity);
+  const currentEmbedMapUrl =
+    searchResult?.embedMapUrl ||
+    buildGoogleMapsEmbedUrl(cleanPlzForUrls, activeCategoryMeta.searchTerm);
+  const currentDirectMapsUrl =
+    searchResult?.directMapsSearchUrl ||
+    buildGoogleMapsDirectSearchUrl(cleanPlzForUrls, activeCategoryMeta.searchTerm);
 
   const handleToggleKey = (key: keyof typeof pkg) => {
     if (coCaregiverViewMode) return;
@@ -58,6 +147,129 @@ export const HomePackageModule: React.FC<HomePackageModuleProps> = ({
     setEventBanner(message);
     setSituationModalOpen(false);
   };
+
+  const handleProceedFromStep1 = () => {
+    const clean = plzInput.trim();
+    if (!/^\d{5}$/.test(clean)) {
+      setPlzError('Bitte gib eine gültige 5-stellige Postleitzahl ein (z. B. 80331).');
+      return;
+    }
+    setPlzError(null);
+    setPlzStep(2);
+  };
+
+  const handleRunMapsSearch = async (categoryToSearch: LocalHelpCategoryId) => {
+    const clean = plzInput.trim();
+    if (!/^\d{5}$/.test(clean)) {
+      setPlzError('Bitte gib zuerst eine gültige 5-stellige Postleitzahl ein.');
+      setPlzStep(1);
+      return;
+    }
+    setPlzError(null);
+    setSelectedCategory(categoryToSearch);
+    setPlzStep(3);
+    setShowTwoClickMap(false);
+    setShowManualEntryForm(false);
+    setManualFormError(null);
+    setSavedConfirmationMsg(null);
+    setIsSearchingMaps(true);
+
+    const res = await findLocalServicesByPlz(clean, categoryToSearch);
+    setSearchResult(res);
+    setIsSearchingMaps(false);
+    if (res.isFallbackMode) {
+      setShowManualEntryForm(true);
+    }
+  };
+
+  const handleQuickJumpToPlzCategory = (category: LocalHelpCategoryId) => {
+    setSelectedCategory(category);
+    plzFinderRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const clean = plzInput.trim();
+    if (/^\d{5}$/.test(clean)) {
+      void handleRunMapsSearch(category);
+    } else {
+      setPlzStep(1);
+    }
+  };
+
+  const handlePrepareContactStep4 = (service: LocalServiceHit) => {
+    const catMeta = LOCAL_HELP_CATEGORIES[service.category] || activeCategoryMeta;
+    setSelectedService(service);
+    setCheckedQuestions([catMeta.checklistQuestions[0]]);
+    setContactStatus('kapazitaet_frei');
+    setContactNotes('');
+    setShowEmailTemplate(false);
+    setEmailCopied(false);
+    setSavedConfirmationMsg(null);
+    setPlzStep(4);
+  };
+
+  const handleTransferManualService = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualName.trim()) {
+      setManualFormError('Bitte trag den Namen des Anbieters ein.');
+      return;
+    }
+    setManualFormError(null);
+    const manualHit = createManualLocalServiceHit({
+      name: manualName,
+      address: manualAddress,
+      phone: manualPhone,
+      plz: cleanPlzForUrls,
+      category: selectedCategory,
+    });
+    setManualName('');
+    setManualAddress('');
+    setManualPhone('');
+    handlePrepareContactStep4(manualHit);
+  };
+
+  const handleToggleChecklistQuestion = (question: string) => {
+    setCheckedQuestions((prev) =>
+      prev.includes(question)
+        ? prev.filter((q) => q !== question)
+        : [...prev, question]
+    );
+  };
+
+  const handleCopyEmailTemplate = async () => {
+    if (!selectedService) return;
+    const tpl = buildLocalServiceEmailTemplate({
+      serviceName: selectedService.name,
+      category: selectedService.category,
+      plz: selectedService.plz,
+      careGrade: profile.currentCareGrade,
+      kassenShortName: kassenCfg.shortName,
+      selectedQuestions: checkedQuestions,
+    });
+    const fullText = `Betreff: ${tpl.subject}\n\n${tpl.body}`;
+    try {
+      await navigator.clipboard.writeText(fullText);
+      setEmailCopied(true);
+      setTimeout(() => setEmailCopied(false), 2500);
+    } catch {
+      setEmailCopied(true);
+    }
+  };
+
+  const handleSaveContactResult = () => {
+    if (!selectedService || coCaregiverViewMode) return;
+    const updatedProfile = saveContactedServiceToCase(profile, {
+      service: selectedService,
+      checkedQuestions,
+      status: contactStatus,
+      notes: contactNotes,
+    });
+    onUpdateProfile(updatedProfile);
+    setSavedConfirmationMsg(
+      `Gespeichert: „${selectedService.name}“ wurde in deiner Kontaktliste und in Fach 5 (Telefon- & E-Mail-Notizen) abgelegt.`
+    );
+  };
+
+  const contactedList = Array.isArray(profile.contactedServices)
+    ? profile.contactedServices
+    : [];
 
   return (
     <div className="space-y-7">
@@ -190,7 +402,815 @@ export const HomePackageModule: React.FC<HomePackageModuleProps> = ({
         )}
       </section>
 
-      {/* 2. Übersichtlich gruppierte Leistungskarten (2x2 + 2 Grid) */}
+      {/* ==================================================================== */}
+      {/* 2. GEFÜHRTE 4-SCHRITTE-PLZ-HILFESUCHE (Google Maps Grounding + 2-Klick-Karte) */}
+      {/* ==================================================================== */}
+      <section
+        ref={plzFinderRef}
+        aria-label="Lokale Hilfsdienste per Postleitzahl finden"
+        className="bg-[#FCFBF8] border border-[#1C1917]/[0.07] rounded-2xl p-6 sm:p-8 shadow-[0_2px_14px_rgba(28,25,23,0.04)] space-y-6"
+      >
+        {/* Ruhiger Fokus-Header mit Schritt-Anzeige 1 / 4 bis 4 / 4 */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#1C1917]/[0.06]">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-[#C2593F]">
+                Lokale Hilfe vor Ort · Schritt {plzStep} / 4
+              </span>
+              <span className="text-xs text-[#57534E]">·</span>
+              <span className="text-xs text-[#57534E] inline-flex items-center gap-1">
+                <ShieldCheck className="w-3.5 h-3.5 text-[#1A3A34]" strokeWidth={1.6} />
+                <span>Nur PLZ &amp; Kategorie (Art. 9 DSGVO)</span>
+              </span>
+            </div>
+            <h2 className="font-display text-xl sm:text-2xl font-medium text-[#1C1917] tracking-[-0.02em] flex items-center gap-2">
+              <MapPin className="w-5 h-5 text-[#1A3A34] shrink-0" strokeWidth={1.6} />
+              <span>Anlaufstellen &amp; Pflegedienste in deiner Nähe finden</span>
+            </h2>
+          </div>
+
+          {/* Fortschrittsbalken 1/4 bis 4/4 (horizontal, ohne 44px Button-Min-Height) */}
+          <div
+            className="flex items-center gap-2"
+            aria-label={`Fortschritt Schritt ${plzStep} von 4`}
+          >
+            <span className="text-xs font-mono font-medium text-[#57534E] mr-1">
+              {plzStep} / 4
+            </span>
+            {([1, 2, 3, 4] as const).map((s) => (
+              <span
+                key={s}
+                className={`block h-2 rounded-full transition-all ${
+                  plzStep === s
+                    ? 'w-8 bg-[#1A3A34]'
+                    : plzStep > s
+                      ? 'w-5 bg-[#2A5C45]'
+                      : 'w-5 bg-[#EAE4D7]'
+                }`}
+              />
+            ))}
+          </div>
+        </div>
+
+        {/* ------------------------------------------------------------------ */}
+        {/* SCHRITT 1: 5-stellige Postleitzahl eingeben */}
+        {/* ------------------------------------------------------------------ */}
+        {plzStep === 1 && (
+          <div className="max-w-xl space-y-5">
+            <div className="space-y-1.5">
+              <h3 className="font-display text-lg font-medium text-[#1C1917]">
+                1. In welcher Postleitzahl wird Unterstützung gebraucht?
+              </h3>
+              <p className="text-xs sm:text-sm text-[#57534E] leading-relaxed">
+                Wir suchen passende Anlaufstellen direkt im Wohnort. Es werden niemals persönliche Daten oder Gesundheitsangaben an Google Maps übertragen.
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+              <div className="relative flex-1 max-w-xs">
+                <label htmlFor="plz-search-input" className="sr-only">
+                  5-stellige Postleitzahl
+                </label>
+                <input
+                  id="plz-search-input"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={5}
+                  value={plzInput}
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/\D/g, '').slice(0, 5);
+                    setPlzInput(digits);
+                    if (plzError) setPlzError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleProceedFromStep1();
+                    }
+                  }}
+                  placeholder="z. B. 80331"
+                  className="w-full px-4 py-3 text-base font-mono font-medium bg-[#F3EFE6] border border-[#1C1917]/[0.1] rounded-xl text-[#1C1917] focus:outline-none focus:border-[#1A3A34]"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={handleProceedFromStep1}
+                className="px-5 py-3 text-xs sm:text-sm font-medium text-[#FCFBF8] bg-[#1A3A34] hover:bg-[#122925] rounded-xl transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <span>Weiter zur Auswahl</span>
+                <ArrowRight className="w-4 h-4" strokeWidth={1.6} />
+              </button>
+            </div>
+
+            {plzError && (
+              <p role="alert" className="text-xs font-medium text-[#C2593F]">
+                {plzError}
+              </p>
+            )}
+          </div>
+        )}
+
+        {/* ------------------------------------------------------------------ */}
+        {/* SCHRITT 2: Hilfekategorie + passender SGB-XI-Budgettopf */}
+        {/* ------------------------------------------------------------------ */}
+        {plzStep === 2 && (
+          <div className="space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="space-y-1">
+                <h3 className="font-display text-lg font-medium text-[#1C1917]">
+                  2. Welche Entlastung suchst du für PLZ <span className="font-mono">{plzInput}</span>?
+                </h3>
+                <p className="text-xs sm:text-sm text-[#57534E]">
+                  Wähle einen Bereich – wir zeigen dir direkt, aus welchem Budgettopf der {kassenCfg.shortName} das bezahlt wird.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPlzStep(1)}
+                className="self-start px-3 py-1.5 text-xs font-medium text-[#57534E] hover:text-[#1C1917] bg-[#F3EFE6] rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.6} />
+                <span>PLZ ändern ({plzInput})</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {(Object.values(LOCAL_HELP_CATEGORIES) as Array<
+                (typeof LOCAL_HELP_CATEGORIES)[LocalHelpCategoryId]
+              >).map((cat) => {
+                const isSelected = selectedCategory === cat.id;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => void handleRunMapsSearch(cat.id)}
+                    className={`p-5 rounded-2xl border text-left transition-all flex flex-col justify-between gap-3 cursor-pointer ${
+                      isSelected
+                        ? 'bg-[#F3EFE6]/90 border-[#1A3A34]/40 shadow-[0_2px_12px_rgba(26,58,52,0.06)]'
+                        : 'bg-[#FCFBF8] border-[#1C1917]/[0.08] hover:bg-[#F3EFE6]/60'
+                    }`}
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-[#1A3A34] bg-[#EAF2ED] px-2.5 py-1 rounded-lg">
+                          {cat.budgetBadge}
+                        </span>
+                        <Search className="w-4 h-4 text-[#1A3A34] shrink-0" strokeWidth={1.6} />
+                      </div>
+                      <div className="font-display text-base sm:text-lg font-medium text-[#1C1917]">
+                        {cat.title}
+                      </div>
+                      <p className="text-xs text-[#57534E] leading-relaxed">
+                        {cat.budgetExplanation}
+                      </p>
+                    </div>
+
+                    <div className="pt-2 border-t border-[#1C1917]/[0.06] flex items-center justify-between text-xs font-medium text-[#1A3A34]">
+                      <span>Anlaufstellen in PLZ {plzInput} suchen</span>
+                      <ArrowRight className="w-3.5 h-3.5" strokeWidth={1.6} />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* ------------------------------------------------------------------ */}
+        {/* SCHRITT 3: Ruhige Ergebnis-Darstellung + DSGVO 2-Klick-Karte + Fallback */}
+        {/* ------------------------------------------------------------------ */}
+        {plzStep === 3 && (
+          <div className="space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <span className="text-xs font-medium text-[#2A5C45]">
+                  {activeCategoryMeta.title} · {activeCategoryMeta.budgetBadge}
+                </span>
+                <h3 className="font-display text-lg sm:text-xl font-medium text-[#1C1917]">
+                  Anlaufstellen für PLZ <span className="font-mono">{cleanPlzForUrls}</span>
+                </h3>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPlzStep(2)}
+                  className="px-3 py-2 text-xs font-medium text-[#57534E] hover:text-[#1C1917] bg-[#F3EFE6] rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.6} />
+                  <span>Andere Kategorie</span>
+                </button>
+
+                {/* DSGVO-konforme 2-Klick-Kartenansicht Toggle */}
+                <button
+                  type="button"
+                  onClick={() => setShowTwoClickMap((prev) => !prev)}
+                  className={`px-3.5 py-2 text-xs font-medium rounded-xl inline-flex items-center gap-1.5 cursor-pointer ${
+                    showTwoClickMap
+                      ? 'bg-[#1A3A34] text-[#FCFBF8] hover:bg-[#122925]'
+                      : 'bg-[#F3EFE6] text-[#1A3A34] hover:bg-[#EAE4D7]'
+                  }`}
+                >
+                  <Map className="w-3.5 h-3.5" strokeWidth={1.6} />
+                  <span>
+                    {showTwoClickMap
+                      ? 'Google Maps Karte ausblenden'
+                      : 'Auf Google Maps Karte zeigen'}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* DSGVO 2-Klick-Karte (lädt erst nach aktivem Klick) */}
+            {showTwoClickMap && (
+              <div className="space-y-2 p-4 rounded-2xl bg-[#F3EFE6]/70 border border-[#1C1917]/[0.08]">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[#57534E]">
+                  <span className="font-medium text-[#1C1917]">
+                    Externe Google-Maps-Ansicht · Es werden nur PLZ und Kategorie übertragen
+                  </span>
+                  <a
+                    href={currentDirectMapsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[#1A3A34] font-medium underline inline-flex items-center gap-1"
+                  >
+                    <span>Im großen Google-Maps-Fenster öffnen</span>
+                    <ExternalLink className="w-3 h-3" strokeWidth={1.6} />
+                  </a>
+                </div>
+                <iframe
+                  title={`Google Maps Suche für ${activeCategoryMeta.searchTerm} in PLZ ${cleanPlzForUrls}`}
+                  src={currentEmbedMapUrl}
+                  loading="lazy"
+                  referrerPolicy="no-referrer-when-downgrade"
+                  className="w-full h-[260px] rounded-2xl border border-[#1C1917]/[0.08] bg-[#FCFBF8]"
+                />
+              </div>
+            )}
+
+            {/* Ruhiger Ladezustand während der Google-Maps-Suche */}
+            {isSearchingMaps && (
+              <div
+                role="status"
+                className="p-6 rounded-2xl bg-[#F3EFE6]/70 border border-[#1C1917]/[0.07] flex flex-col sm:flex-row items-center gap-4"
+              >
+                <div className="w-9 h-9 rounded-xl bg-[#1A3A34]/10 flex items-center justify-center shrink-0">
+                  <RefreshCw className="w-4 h-4 text-[#1A3A34] animate-spin" strokeWidth={1.6} />
+                </div>
+                <div className="space-y-1 text-center sm:text-left">
+                  <div className="text-sm font-medium text-[#1C1917]">
+                    Suche passende Anlaufstellen in Google Maps für PLZ {cleanPlzForUrls} …
+                  </div>
+                  <p className="text-xs text-[#57534E]">
+                    Wir wählen maximal 3 übersichtliche Anlaufstellen vor, damit du nicht von langen Listen erschlagen wirst.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Ausfallsicherer Demo-Fallback bei 429 / Netzwerkfehler / 0 Treffern */}
+            {!isSearchingMaps && searchResult?.isFallbackMode && (
+              <div className="p-5 sm:p-6 rounded-2xl bg-[#F3EFE6]/80 border border-[#1C1917]/[0.08] space-y-4">
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-[#C2593F]">
+                    Direkte Karten-Auswahl verfügbar
+                  </div>
+                  <p className="text-sm font-medium text-[#1C1917] leading-relaxed">
+                    {searchResult.fallbackMessage ||
+                      'Die automatische Vorauswahl macht gerade eine kurze Pause – du kannst Anbieter direkt auf der Karte ansehen und hier übernehmen.'}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  {!showTwoClickMap && (
+                    <button
+                      type="button"
+                      onClick={() => setShowTwoClickMap(true)}
+                      className="px-4 py-2.5 text-xs font-medium text-[#FCFBF8] bg-[#1A3A34] hover:bg-[#122925] rounded-xl inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Map className="w-3.5 h-3.5" strokeWidth={1.6} />
+                      <span>Google Maps Karte laden</span>
+                    </button>
+                  )}
+
+                  <a
+                    href={currentDirectMapsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-4 py-2.5 text-xs font-medium text-[#1A3A34] bg-[#FCFBF8] border border-[#1C1917]/[0.1] hover:bg-[#EAE4D7] rounded-xl inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <span>Google-Maps-Suche in neuem Tab öffnen</span>
+                    <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.6} />
+                  </a>
+                </div>
+              </div>
+            )}
+
+            {/* Maximal 3 übersichtliche Treffer-Karten */}
+            {!isSearchingMaps &&
+              searchResult &&
+              searchResult.services.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  {searchResult.services.slice(0, 3).map((service) => (
+                    <div
+                      key={service.id}
+                      className="p-5 rounded-2xl bg-[#FCFBF8] border border-[#1C1917]/[0.08] shadow-[0_2px_12px_rgba(28,25,23,0.03)] flex flex-col justify-between gap-4"
+                    >
+                      <div className="space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <h4 className="font-display text-base font-medium text-[#1C1917] leading-snug">
+                            {service.name}
+                          </h4>
+                          {service.rating && (
+                            <span className="px-2 py-0.5 rounded-lg bg-[#F3EFE6] text-[11px] font-mono font-medium text-[#1A3A34] shrink-0">
+                              ★ {service.rating}
+                            </span>
+                          )}
+                        </div>
+
+                        <p className="text-xs text-[#57534E] leading-relaxed">
+                          {service.address}
+                        </p>
+
+                        {service.focusSummary && (
+                          <p className="text-xs text-[#1A3A34] font-medium">
+                            {service.focusSummary}
+                          </p>
+                        )}
+
+                        {/* Telefonnummer (niemals erfunden!) oder Direktlink zu Google Maps */}
+                        <div className="pt-1">
+                          {service.phone ? (
+                            <a
+                              href={`tel:${service.phone.replace(/\s+/g, '')}`}
+                              className="inline-flex items-center gap-1.5 text-xs font-mono font-medium text-[#1A3A34] hover:underline"
+                            >
+                              <Phone className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
+                              <span>{service.phone}</span>
+                            </a>
+                          ) : (
+                            <a
+                              href={service.mapsUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#57534E] hover:text-[#1A3A34] underline"
+                            >
+                              <Phone className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
+                              <span>Telefonnummer in Google Maps prüfen</span>
+                            </a>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="pt-3 border-t border-[#1C1917]/[0.06] space-y-2.5">
+                        <a
+                          href={service.mapsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-xs font-medium text-[#57534E] hover:text-[#1A3A34] inline-flex items-center gap-1"
+                        >
+                          <span>In Google Maps öffnen</span>
+                          <ExternalLink className="w-3 h-3" strokeWidth={1.6} />
+                        </a>
+
+                        <button
+                          type="button"
+                          onClick={() => handlePrepareContactStep4(service)}
+                          className="w-full px-4 py-2.5 text-xs font-medium text-[#FCFBF8] bg-[#1A3A34] hover:bg-[#122925] rounded-xl transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <span>Kontakt vorbereiten</span>
+                          <ArrowRight className="w-3.5 h-3.5" strokeWidth={1.6} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+            {/* Option unter den Karten: "+ Anderen Dienst aus der Karte eintragen" */}
+            {!isSearchingMaps && (
+              <div className="pt-2">
+                {!showManualEntryForm && !searchResult?.isFallbackMode ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowManualEntryForm(true)}
+                    className="px-4 py-2.5 text-xs font-medium text-[#1A3A34] bg-[#F3EFE6] hover:bg-[#EAE4D7] rounded-xl inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" strokeWidth={1.6} />
+                    <span>+ Anderen Dienst aus der Karte eintragen</span>
+                  </button>
+                ) : (
+                  <form
+                    onSubmit={handleTransferManualService}
+                    className="p-5 rounded-2xl bg-[#F3EFE6]/75 border border-[#1C1917]/[0.08] space-y-4"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h4 className="font-display text-base font-medium text-[#1C1917]">
+                          Dienst für Checkliste übernehmen
+                        </h4>
+                        <p className="text-xs text-[#57534E]">
+                          Trag einen Anbieter ein, den du auf der Google-Maps-Karte entdeckt hast – wir bereiten sofort die 4-Punkte-Checkliste vor.
+                        </p>
+                      </div>
+                      {!searchResult?.isFallbackMode && (
+                        <button
+                          type="button"
+                          onClick={() => setShowManualEntryForm(false)}
+                          className="p-1.5 text-xs text-[#57534E] hover:text-[#1C1917] cursor-pointer"
+                        >
+                          Schließen
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label
+                          htmlFor="manual-service-name"
+                          className="block text-xs font-medium text-[#1C1917] mb-1"
+                        >
+                          Name des Dienstes *
+                        </label>
+                        <input
+                          id="manual-service-name"
+                          type="text"
+                          value={manualName}
+                          onChange={(e) => {
+                            setManualName(e.target.value);
+                            if (manualFormError) setManualFormError(null);
+                          }}
+                          placeholder="z. B. Caritas Sozialstation"
+                          className="w-full px-3.5 py-2 text-xs bg-[#FCFBF8] border border-[#1C1917]/[0.1] rounded-xl text-[#1C1917]"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="manual-service-phone"
+                          className="block text-xs font-medium text-[#1C1917] mb-1"
+                        >
+                          Telefonnummer (optional)
+                        </label>
+                        <input
+                          id="manual-service-phone"
+                          type="text"
+                          value={manualPhone}
+                          onChange={(e) => setManualPhone(e.target.value)}
+                          placeholder="z. B. 089 123456"
+                          className="w-full px-3.5 py-2 text-xs bg-[#FCFBF8] border border-[#1C1917]/[0.1] rounded-xl text-[#1C1917]"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="manual-service-address"
+                          className="block text-xs font-medium text-[#1C1917] mb-1"
+                        >
+                          Adresse / Ort (optional)
+                        </label>
+                        <input
+                          id="manual-service-address"
+                          type="text"
+                          value={manualAddress}
+                          onChange={(e) => setManualAddress(e.target.value)}
+                          placeholder={`z. B. PLZ ${cleanPlzForUrls}`}
+                          className="w-full px-3.5 py-2 text-xs bg-[#FCFBF8] border border-[#1C1917]/[0.1] rounded-xl text-[#1C1917]"
+                        />
+                      </div>
+                    </div>
+
+                    {manualFormError && (
+                      <p role="alert" className="text-xs font-medium text-[#C2593F]">
+                        {manualFormError}
+                      </p>
+                    )}
+
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        className="px-4 py-2.5 text-xs font-medium text-[#FCFBF8] bg-[#1A3A34] hover:bg-[#122925] rounded-xl inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <span>Dienst für Checkliste übernehmen</span>
+                        <ArrowRight className="w-3.5 h-3.5" strokeWidth={1.6} />
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ------------------------------------------------------------------ */}
+        {/* SCHRITT 4: Kontakt-Checkliste, E-Mail-Vorlage & Speichern in Fach 5 */}
+        {/* ------------------------------------------------------------------ */}
+        {plzStep === 4 && selectedService && (
+          <div className="space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <span className="text-xs font-medium text-[#2A5C45]">
+                  {LOCAL_HELP_CATEGORIES[selectedService.category].title} ·{' '}
+                  {LOCAL_HELP_CATEGORIES[selectedService.category].budgetBadge}
+                </span>
+                <h3 className="font-display text-xl font-medium text-[#1C1917]">
+                  4. Gesprächs-Checkliste für {selectedService.name}
+                </h3>
+                <p className="text-xs text-[#57534E]">
+                  {selectedService.address} · PLZ {selectedService.plz}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPlzStep(3)}
+                  className="px-3.5 py-2 text-xs font-medium text-[#57534E] hover:text-[#1C1917] bg-[#F3EFE6] rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.6} />
+                  <span>Zurück zur Auswahl</span>
+                </button>
+
+                {selectedService.phone ? (
+                  <a
+                    href={`tel:${selectedService.phone.replace(/\s+/g, '')}`}
+                    className="px-4 py-2 text-xs font-mono font-medium text-[#FCFBF8] bg-[#1A3A34] hover:bg-[#122925] rounded-xl inline-flex items-center gap-1.5"
+                  >
+                    <Phone className="w-3.5 h-3.5" strokeWidth={1.6} />
+                    <span>Jetzt anrufen: {selectedService.phone}</span>
+                  </a>
+                ) : (
+                  <a
+                    href={selectedService.mapsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-4 py-2 text-xs font-medium text-[#1A3A34] bg-[#F3EFE6] hover:bg-[#EAE4D7] rounded-xl inline-flex items-center gap-1.5"
+                  >
+                    <Phone className="w-3.5 h-3.5" strokeWidth={1.6} />
+                    <span>Telefonnummer in Google Maps prüfen</span>
+                    <ExternalLink className="w-3 h-3" strokeWidth={1.6} />
+                  </a>
+                )}
+
+                <a
+                  href={selectedService.mapsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3.5 py-2 text-xs font-medium text-[#1A3A34] bg-[#F3EFE6] hover:bg-[#EAE4D7] rounded-xl inline-flex items-center gap-1.5"
+                >
+                  <span>In Google Maps öffnen</span>
+                  <ExternalLink className="w-3 h-3" strokeWidth={1.6} />
+                </a>
+              </div>
+            </div>
+
+            {/* 4-Punkte-Telefon-Checkliste */}
+            <div className="p-5 rounded-2xl bg-[#F3EFE6]/70 border border-[#1C1917]/[0.07] space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-[#1C1917]">
+                  4-Punkte-Checkliste für dein Telefonat oder deine E-Mail
+                </div>
+                <span className="text-[11px] text-[#57534E]">
+                  Abgehakte Fragen werden in Fach 5 mitprotokolliert
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                {LOCAL_HELP_CATEGORIES[selectedService.category].checklistQuestions.map(
+                  (question, idx) => {
+                    const isChecked = checkedQuestions.includes(question);
+                    return (
+                      <label
+                        key={idx}
+                        className={`flex items-start gap-3 p-3 rounded-xl border transition-colors cursor-pointer ${
+                          isChecked
+                            ? 'bg-[#FCFBF8] border-[#1A3A34]/30'
+                            : 'bg-[#FCFBF8]/60 border-[#1C1917]/[0.06]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => handleToggleChecklistQuestion(question)}
+                          className="mt-0.5 w-4 h-4 rounded border-[#1C1917]/25 text-[#1A3A34]"
+                        />
+                        <span className="text-xs sm:text-sm text-[#1C1917] leading-relaxed">
+                          {question}
+                        </span>
+                      </label>
+                    );
+                  }
+                )}
+              </div>
+
+              {/* Fertige E-Mail-Vorlage zum Aufklappen & Kopieren */}
+              <div className="pt-2 flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowEmailTemplate((prev) => !prev)}
+                  className="text-xs font-medium text-[#1A3A34] underline cursor-pointer"
+                >
+                  {showEmailTemplate
+                    ? 'Fertige E-Mail-Vorlage ausblenden'
+                    : 'Lieber schriftlich anfragen? Fertige E-Mail-Vorlage anzeigen'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleCopyEmailTemplate()}
+                  className="px-3.5 py-1.5 text-xs font-medium text-[#1A3A34] bg-[#FCFBF8] border border-[#1C1917]/[0.1] hover:bg-[#EAE4D7] rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {emailCopied ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-[#2A5C45]" strokeWidth={1.6} />
+                      <span>E-Mail-Vorlage kopiert</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" strokeWidth={1.6} />
+                      <span>E-Mail-Text kopieren</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {showEmailTemplate && (
+                <div className="p-4 rounded-xl bg-[#FCFBF8] border border-[#1C1917]/[0.08] space-y-2">
+                  {(() => {
+                    const tpl = buildLocalServiceEmailTemplate({
+                      serviceName: selectedService.name,
+                      category: selectedService.category,
+                      plz: selectedService.plz,
+                      careGrade: profile.currentCareGrade,
+                      kassenShortName: kassenCfg.shortName,
+                      selectedQuestions: checkedQuestions,
+                    });
+                    return (
+                      <>
+                        <div className="text-xs font-semibold text-[#1C1917]">
+                          Betreff: {tpl.subject}
+                        </div>
+                        <pre className="text-xs text-[#57534E] whitespace-pre-wrap font-sans leading-relaxed">
+                          {tpl.body}
+                        </pre>
+                      </>
+                    );
+                  })()}
+                </div>
+              )}
+            </div>
+
+            {/* Ergebnis & Notiz -> Speichern in contactedServices + Fach 5 */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="contact-result-status"
+                  className="block text-xs font-medium text-[#1C1917]"
+                >
+                  Ergebnis des Kontakts
+                </label>
+                <select
+                  id="contact-result-status"
+                  disabled={coCaregiverViewMode}
+                  value={contactStatus}
+                  onChange={(e) =>
+                    setContactStatus(e.target.value as ContactedLocalServiceStatus)
+                  }
+                  className="w-full px-3.5 py-2.5 text-xs font-medium bg-[#F3EFE6] border border-[#1C1917]/[0.1] rounded-xl text-[#1C1917]"
+                >
+                  <option value="kapazitaet_frei">
+                    Kapazität frei / Erstgespräch vereinbart
+                  </option>
+                  <option value="warteliste_rueckruf">
+                    Rückruf offen / Warteliste
+                  </option>
+                  <option value="keine_kapazitaet">
+                    Aktuell keine Kapazität
+                  </option>
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="contact-result-notes"
+                  className="block text-xs font-medium text-[#1C1917]"
+                >
+                  Kurze Gesprächsnotiz für Fach 5 (optional)
+                </label>
+                <input
+                  id="contact-result-notes"
+                  type="text"
+                  disabled={coCaregiverViewMode}
+                  value={contactNotes}
+                  onChange={(e) => setContactNotes(e.target.value)}
+                  placeholder="z. B. Frau Weber ruft am Donnerstag wegen Schnuppertag zurück"
+                  className="w-full px-3.5 py-2.5 text-xs bg-[#F3EFE6] border border-[#1C1917]/[0.1] rounded-xl text-[#1C1917]"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+              <span className="text-xs text-[#57534E]">
+                Wird beim Speichern automatisch in{' '}
+                <strong className="text-[#1C1917]">
+                  Fach 5 (Telefon- &amp; E-Mail-Notizen)
+                </strong>{' '}
+                dokumentiert.
+              </span>
+
+              <button
+                type="button"
+                disabled={coCaregiverViewMode}
+                onClick={handleSaveContactResult}
+                className="px-5 py-3 text-xs sm:text-sm font-medium text-[#FCFBF8] bg-[#1A3A34] hover:bg-[#122925] rounded-xl transition-colors inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Check className="w-4 h-4" strokeWidth={1.6} />
+                <span>Ergebnis speichern</span>
+              </button>
+            </div>
+
+            {savedConfirmationMsg && (
+              <div
+                role="status"
+                className="p-4 rounded-xl bg-[#EAF2ED] border border-[#2A5C45]/20 text-xs sm:text-sm text-[#2A5C45] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <span className="flex items-center gap-2 font-medium">
+                  <FolderCheck className="w-4 h-4 shrink-0" strokeWidth={1.6} />
+                  <span>{savedConfirmationMsg}</span>
+                </span>
+                {onNavigateToFolder && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onNavigateToFolder('fach_5_telefon_email_notizen')
+                    }
+                    className="px-3.5 py-1.5 rounded-lg bg-[#2A5C45] text-[#FCFBF8] text-xs font-medium cursor-pointer shrink-0"
+                  >
+                    In Fach 5 ansehen
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Bereits kontaktierte Dienste dieses Pflegefalls (Übersicht unten im Modul) */}
+        {contactedList.length > 0 && (
+          <div className="pt-5 border-t border-[#1C1917]/[0.06] space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#1C1917]">
+                Bereits kontaktierte Anlaufstellen ({contactedList.length}) · Synchronisiert mit Fach 5
+              </span>
+              {onNavigateToFolder && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateToFolder('fach_5_telefon_email_notizen')}
+                  className="text-xs font-medium text-[#1A3A34] underline cursor-pointer"
+                >
+                  Alle Protokolle in Fach 5 öffnen
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {contactedList.slice(0, 4).map((entry) => (
+                <div
+                  key={entry.id}
+                  className="p-3.5 rounded-xl bg-[#F3EFE6]/70 border border-[#1C1917]/[0.07] flex flex-col justify-between gap-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-[#1C1917]">
+                        {entry.serviceName}
+                      </div>
+                      <div className="text-[11px] text-[#57534E]">
+                        {entry.categoryLabel} · PLZ {entry.plz} · {entry.contactedAt}
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-medium shrink-0 ${
+                        entry.status === 'kapazitaet_frei'
+                          ? 'bg-[#EAF2ED] text-[#2A5C45]'
+                          : entry.status === 'warteliste_rueckruf'
+                            ? 'bg-[#FBF3E4] text-[#9A5B13]'
+                            : 'bg-[#EAE4D7] text-[#57534E]'
+                      }`}
+                    >
+                      {getContactStatusLabel(entry.status)}
+                    </span>
+                  </div>
+                  {entry.notes && (
+                    <p className="text-xs text-[#1C1917] italic">„{entry.notes}“</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 3. Übersichtlich gruppierte Leistungskarten (2x2 + 2 Grid) */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         {/* Karte 1: Entlastungsbetrag 131 € */}
         <div
@@ -223,12 +1243,21 @@ export const HomePackageModule: React.FC<HomePackageModuleProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center justify-between pt-3 border-t border-[#1C1917]/[0.06]">
-            <JargonInfo
-              term="§ 45b SGB XI"
-              explanation="131 € monatlich ab Pflegegrad 1 für nach Landesrecht anerkannte Alltagsbegleiter und Nachbarschaftshelfer."
-              compact={true}
-            />
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#1C1917]/[0.06]">
+            <div className="flex items-center gap-2">
+              <JargonInfo
+                term="§ 45b SGB XI"
+                explanation="131 € monatlich ab Pflegegrad 1 für nach Landesrecht anerkannte Alltagsbegleiter und Nachbarschaftshelfer."
+                compact={true}
+              />
+              <button
+                type="button"
+                onClick={() => handleQuickJumpToPlzCategory('alltagshilfe')}
+                className="text-xs font-medium text-[#1A3A34] underline cursor-pointer"
+              >
+                Alltagshilfe per PLZ finden
+              </button>
+            </div>
             <button
               type="button"
               disabled={coCaregiverViewMode}
@@ -277,12 +1306,21 @@ export const HomePackageModule: React.FC<HomePackageModuleProps> = ({
             </p>
           </div>
 
-          <div className="flex items-center justify-between pt-3 border-t border-[#1C1917]/[0.06]">
-            <JargonInfo
-              term="§ 45a Abs. 4 SGB XI"
-              explanation="Ungenutzte Sachleistungen (§ 36) können bis zu 40 % für Alltagshilfe genutzt werden; das Pflegegeld reduziert sich nur anteilig."
-              compact={true}
-            />
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#1C1917]/[0.06]">
+            <div className="flex items-center gap-2">
+              <JargonInfo
+                term="§ 45a Abs. 4 SGB XI"
+                explanation="Ungenutzte Sachleistungen (§ 36) können bis zu 40 % für Alltagshilfe genutzt werden; das Pflegegeld reduziert sich nur anteilig."
+                compact={true}
+              />
+              <button
+                type="button"
+                onClick={() => handleQuickJumpToPlzCategory('pflegedienst')}
+                className="text-xs font-medium text-[#1A3A34] underline cursor-pointer"
+              >
+                Pflegedienst per PLZ finden
+              </button>
+            </div>
             <div className="flex items-center gap-1 p-1 bg-[#F3EFE6] rounded-xl">
               {([0, 20, 40] as (0 | 20 | 40)[]).map((pct) => (
                 <button
@@ -502,6 +1540,15 @@ export const HomePackageModule: React.FC<HomePackageModuleProps> = ({
             <p className="text-xs text-[#57534E] leading-relaxed">
               Gemeinsamer Jahresbetrag (bis <span className="font-mono tabular-nums">3.539 €</span>), wenn pflegende Angehörige Urlaub, Pause oder Vertretung brauchen.
             </p>
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={() => handleQuickJumpToPlzCategory('tagespflege')}
+                className="text-xs font-medium text-[#1A3A34] underline cursor-pointer"
+              >
+                Tagespflege &amp; Entlastung per PLZ finden
+              </button>
+            </div>
           </div>
         </div>
       </section>

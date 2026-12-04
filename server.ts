@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -282,7 +282,7 @@ function buildMultiTurnContents(
             typeof turn.text === 'string' &&
             turn.text.trim().length > 0
         )
-        .slice(-12)
+        .slice(-6)
         .map((turn) => ({
           role: turn.role,
           parts: [{ text: turn.text.trim() }],
@@ -560,6 +560,38 @@ function getGenAIClient(): GoogleGenAI {
   });
 }
 
+function normalizeServerGeminiError(err: unknown): {
+  status: number;
+  errorCode: 'QUOTA_EXHAUSTED' | 'NETWORK_OR_API_ERROR';
+  error: string;
+} {
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  const rawStatus =
+    typeof (err as { status?: number })?.status === 'number'
+      ? (err as { status: number }).status
+      : undefined;
+
+  const isQuota =
+    rawStatus === 429 ||
+    /429|RESOURCE_EXHAUSTED|quota|rate[\s_-]*limit|too many requests/i.test(rawMessage);
+
+  if (isQuota) {
+    return {
+      status: 429,
+      errorCode: 'QUOTA_EXHAUSTED',
+      error:
+        'Der Antwort-Dienst hat gerade sein aktuelles Nutzungslimit erreicht. Warte bitte einen kurzen Moment und versuche es dann noch einmal – deine bisherige Eingabe geht nicht verloren.',
+    };
+  }
+
+  return {
+    status: rawStatus && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 502,
+    errorCode: 'NETWORK_OR_API_ERROR',
+    error:
+      'Der Antwort-Dienst ist im Moment kurzzeitig nicht erreichbar. Bitte prüfe deine Verbindung und versuche es gleich noch einmal.',
+  };
+}
+
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
@@ -569,6 +601,7 @@ async function startServer() {
   app.post('/api/assistant/ask', async (req, res) => {
     try {
       const { question, history, context, isMedicalDeviceZone } = req.body as {
+        model?: string;
         question?: string;
         history?: AssistantChatTurn[];
         context?: SanitizedAssistantContext;
@@ -586,7 +619,7 @@ async function startServer() {
       const trimmedQuestion = typeof question === 'string' ? question.trim() : '';
       if (!trimmedQuestion) {
         res.status(400).json({
-          error: 'Bitte geben Sie eine Frage ein oder nutzen Sie die Spracheingabe.',
+          error: 'Bitte gib eine Frage ein oder nutze die Spracheingabe.',
         });
         return;
       }
@@ -612,21 +645,20 @@ async function startServer() {
       const ai = getGenAIClient();
 
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-2.5-flash',
         contents,
         config: {
           systemInstruction,
           tools: [{ googleSearch: {} }],
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.LOW,
-          },
         },
       });
 
       const answerText = (response.text ?? '').trim();
       if (!answerText) {
         res.status(502).json({
-          error: 'Der Pflege-Assistent konnte keine Antwort generieren. Bitte versuchen Sie es erneut.',
+          errorCode: 'NETWORK_OR_API_ERROR',
+          error:
+            'Der Antwort-Dienst konnte gerade keine Antwort formulieren. Bitte versuche es noch einmal.',
         });
         return;
       }
@@ -641,14 +673,10 @@ async function startServer() {
         sources,
       });
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Unbekannter Fehler bei der Anfrage an den Pflege-Assistenten.';
-      const status =
-        typeof (err as { status?: number })?.status === 'number'
-          ? (err as { status: number }).status
-          : 500;
-      res.status(status).json({
-        error: message,
+      const normalizedErr = normalizeServerGeminiError(err);
+      res.status(normalizedErr.status).json({
+        errorCode: normalizedErr.errorCode,
+        error: normalizedErr.error,
       });
     }
   });
@@ -698,7 +726,7 @@ async function startServer() {
       const ai = getGenAIClient();
 
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-2.5-flash',
         contents: trimmedText,
         config: {
           systemInstruction,
@@ -790,16 +818,15 @@ async function startServer() {
             },
             required: ['documentEntries', 'nbaNotes'],
           },
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.LOW,
-          },
         },
       });
 
       const rawJsonText = (response.text ?? '').trim();
       if (!rawJsonText) {
         res.status(502).json({
-          error: 'Die Ereignis-Analyse konnte kein strukturiertes Ergebnis erzeugen. Bitte versuchen Sie es erneut.',
+          errorCode: 'NETWORK_OR_API_ERROR',
+          error:
+            'Die Ereignis-Analyse konnte kein strukturiertes Ergebnis erzeugen. Bitte versuche es noch einmal.',
         });
         return;
       }
@@ -809,7 +836,9 @@ async function startServer() {
         parsed = JSON.parse(rawJsonText);
       } catch {
         res.status(502).json({
-          error: 'Antwort der Ereignis-Analyse war kein gültiges JSON. Bitte erneut versuchen.',
+          errorCode: 'NETWORK_OR_API_ERROR',
+          error:
+            'Die Antwort der Ereignis-Analyse konnte nicht verarbeitet werden. Bitte versuche es noch einmal.',
         });
         return;
       }
@@ -819,14 +848,311 @@ async function startServer() {
         result: normalized,
       });
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Unbekannter Fehler bei der automatischen Ereignis-Einsortierung.';
-      const status =
-        typeof (err as { status?: number })?.status === 'number'
-          ? (err as { status: number }).status
-          : 500;
-      res.status(status).json({
-        error: message,
+      const normalizedErr = normalizeServerGeminiError(err);
+      res.status(normalizedErr.status).json({
+        errorCode: normalizedErr.errorCode,
+        error: normalizedErr.error,
+      });
+    }
+  });
+
+  // ============================================================================
+  // PLZ-HILFESUCHE MIT GOOGLE MAPS GROUNDING (Art. 9 DSGVO: Nur PLZ + Kategorie)
+  // ============================================================================
+  const SERVER_LOCAL_HELP_CATEGORIES: Record<
+    string,
+    { searchTerm: string; shortTitle: string; title: string }
+  > = {
+    alltagshilfe: {
+      searchTerm: 'Alltagshilfe Seniorenbetreuung',
+      shortTitle: 'Alltagshilfe',
+      title: 'Alltagshilfe & Haushalt',
+    },
+    pflegedienst: {
+      searchTerm: 'Ambulanter Pflegedienst',
+      shortTitle: 'Pflegedienst',
+      title: 'Ambulanter Pflegedienst',
+    },
+    tagespflege: {
+      searchTerm: 'Tagespflege Senioren',
+      shortTitle: 'Tagespflege',
+      title: 'Tagespflege & Auszeit',
+    },
+    pflegeberatung: {
+      searchTerm: 'Pflegestützpunkt Pflegeberatung',
+      shortTitle: 'Pflegestützpunkt',
+      title: 'Pflegestützpunkt & Beratung',
+    },
+  };
+
+  function sanitizeServerPhone(rawPhone?: string | null): string | null {
+    if (!rawPhone || typeof rawPhone !== 'string') return null;
+    const trimmed = rawPhone.trim();
+    if (!trimmed) return null;
+    const lower = trimmed.toLowerCase();
+    if (
+      lower.includes('google maps') ||
+      lower.includes('nicht angegeben') ||
+      lower.includes('keine') ||
+      lower.includes('unbekannt') ||
+      lower.includes('n/a') ||
+      lower.includes('prüfen') ||
+      lower.includes('ansehen') ||
+      lower.includes('muster') ||
+      lower.includes('beispiel') ||
+      lower.includes('xxx') ||
+      lower === '-' ||
+      lower === '—'
+    ) {
+      return null;
+    }
+    const digitsOnly = trimmed.replace(/\D/g, '');
+    if (digitsOnly.length < 6 || digitsOnly.length > 16) return null;
+    if (/^(012345|123456|000000|999999|111111)/.test(digitsOnly)) return null;
+    return trimmed;
+  }
+
+  function sanitizeServerRating(rawRating?: string | null): string | null {
+    if (!rawRating || typeof rawRating !== 'string') return null;
+    const cleaned = rawRating.trim().replace('.', ',');
+    const match = cleaned.match(/^([1-5](?:,\d)?)/);
+    return match ? match[1] : null;
+  }
+
+  function normalizeServerTitleForMatching(value: string): string {
+    return (value || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9äöüß]/g, '')
+      .trim();
+  }
+
+  function buildServerProviderFallbackMapsUrl(name: string, address: string, plz: string): string {
+    const query = [name, address, plz, 'Deutschland']
+      .map((part) => (part || '').trim())
+      .filter(Boolean)
+      .join(' ');
+    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+  }
+
+  function parseServerMapsGroundingItems(
+    rawText: string,
+    groundingChunks: Array<{ maps?: { uri?: string; title?: string } }> | undefined,
+    plz: string,
+    category: string
+  ) {
+    const categoryMeta =
+      SERVER_LOCAL_HELP_CATEGORIES[category] || SERVER_LOCAL_HELP_CATEGORIES.alltagshilfe;
+    const validChunks: Array<{ title: string; uri: string; used: boolean }> = [];
+
+    if (Array.isArray(groundingChunks)) {
+      const seenUris = new Set<string>();
+      for (const chunk of groundingChunks) {
+        const uri = chunk?.maps?.uri?.trim();
+        const title = chunk?.maps?.title?.trim();
+        if (uri && /^https?:\/\//i.test(uri) && !seenUris.has(uri)) {
+          seenUris.add(uri);
+          validChunks.push({
+            title: title || `${categoryMeta.shortTitle} (${plz})`,
+            uri,
+            used: false,
+          });
+        }
+      }
+    }
+
+    const lines = (rawText || '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    const results: Array<{
+      id: string;
+      name: string;
+      address: string;
+      phone: string | null;
+      rating: string | null;
+      focusSummary: string;
+      mapsUrl: string;
+      category: string;
+      plz: string;
+      sourceType: 'grounding_item' | 'grounding_chunk';
+    }> = [];
+
+    for (const line of lines) {
+      if (results.length >= 3) break;
+      const cleanedLine = line.replace(/^[-*•\d.)\s]+/, '').trim();
+      if (!cleanedLine.toUpperCase().startsWith('ITEM')) continue;
+
+      const parts = cleanedLine.split('|').map((p) => p.trim());
+      if (parts.length < 3) continue;
+
+      const rawName = (parts[1] || '').replace(/\*\*/g, '').trim();
+      const rawAddress = (parts[2] || '').replace(/\*\*/g, '').trim();
+      const rawPhone = parts[3] || '';
+      const rawRating = parts[4] || '';
+      const rawFocus = (parts[5] || '').replace(/\*\*/g, '').trim();
+
+      if (!rawName) continue;
+
+      const normName = normalizeServerTitleForMatching(rawName);
+      let matchedChunk = validChunks.find(
+        (c) =>
+          !c.used &&
+          normName.length >= 3 &&
+          (normalizeServerTitleForMatching(c.title).includes(normName) ||
+            normName.includes(normalizeServerTitleForMatching(c.title)))
+      );
+
+      if (!matchedChunk) {
+        matchedChunk = validChunks.find((c) => !c.used);
+      }
+
+      if (matchedChunk) {
+        matchedChunk.used = true;
+      }
+
+      const mapsUrl =
+        matchedChunk?.uri ||
+        buildServerProviderFallbackMapsUrl(rawName, rawAddress || `PLZ ${plz}`, plz);
+
+      const focusWords = (rawFocus || categoryMeta.shortTitle).split(/\s+/).slice(0, 10).join(' ');
+
+      results.push({
+        id: `maps-hit-${plz}-${category}-${results.length + 1}`,
+        name: rawName,
+        address: rawAddress || `Raum PLZ ${plz}`,
+        phone: sanitizeServerPhone(rawPhone),
+        rating: sanitizeServerRating(rawRating),
+        focusSummary: focusWords || categoryMeta.shortTitle,
+        mapsUrl,
+        category,
+        plz,
+        sourceType: 'grounding_item',
+      });
+    }
+
+    for (const chunk of validChunks) {
+      if (results.length >= 3) break;
+      if (chunk.used) continue;
+
+      chunk.used = true;
+      results.push({
+        id: `maps-chunk-${plz}-${category}-${results.length + 1}`,
+        name: chunk.title,
+        address: `PLZ-Bereich ${plz} (Adresse in Google Maps hinterlegt)`,
+        phone: null,
+        rating: null,
+        focusSummary: categoryMeta.title,
+        mapsUrl: chunk.uri,
+        category,
+        plz,
+        sourceType: 'grounding_chunk',
+      });
+    }
+
+    return results.slice(0, 3);
+  }
+
+  app.post('/api/local-help/search', async (req, res) => {
+    try {
+      const { plz, category, isMedicalDeviceZone } = req.body as {
+        plz?: string;
+        category?: string;
+        isMedicalDeviceZone?: boolean;
+      };
+
+      if (isMedicalDeviceZone) {
+        res.status(403).json({
+          error:
+            'Regulatorische KI-Firewall (DiGA/MDR): Im Bereich „Selbstfürsorge“ sind Aufrufe an generative KI-Dienste gesperrt.',
+        });
+        return;
+      }
+
+      const cleanPlz = typeof plz === 'string' ? plz.trim() : '';
+      if (!/^\d{5}$/.test(cleanPlz)) {
+        res.status(400).json({
+          error: 'Bitte gib eine gültige 5-stellige Postleitzahl ein.',
+        });
+        return;
+      }
+
+      const cleanCategory =
+        typeof category === 'string' && SERVER_LOCAL_HELP_CATEGORIES[category]
+          ? category
+          : 'alltagshilfe';
+      const categoryMeta = SERVER_LOCAL_HELP_CATEGORIES[cleanCategory];
+
+      const prompt = `Suche über Google Maps maximal 3 echte, seriöse Anlaufstellen für "${categoryMeta.searchTerm}" in oder nahe der Postleitzahl ${cleanPlz} in Deutschland.
+
+WICHTIGE REGELN:
+1. Gib maximal 3 reale Anbieter zurück.
+2. Erfinde NIEMALS Telefonnummern. Wenn in Google Maps keine echte Telefonnummer hinterlegt ist, schreibe exakt "In Google Maps ansehen".
+3. Antworte AUSSCHLIESSLICH im folgenden maschinenlesbaren Zeilenformat (eine Zeile pro Anbieter, getrennt durch " | "):
+ITEM | Name | Adresse | Telefon (oder "In Google Maps ansehen") | Bewertung (z. B. "4,7" oder "") | Kurzer Schwerpunkt (max. 10 Wörter)`;
+
+      const ai = getGenAIClient();
+      // WICHTIG: Bei tools: [{ googleMaps: {} }] sind responseMimeType und responseSchema NICHT erlaubt.
+      let response;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          response = await ai.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: prompt,
+            config: {
+              tools: [{ googleMaps: {} }],
+            },
+          });
+          break;
+        } catch (innerErr: unknown) {
+          const normalizedErr = normalizeServerGeminiError(innerErr);
+          if (normalizedErr.status === 429 && attempt === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            continue;
+          }
+          // Ausfallsicherer Fallback für die 2-Klick-Karte ohne 429-Browser-Konsolenfehler
+          res.status(200).json({
+            plz: cleanPlz,
+            category: cleanCategory,
+            searchTerm: categoryMeta.searchTerm,
+            services: [],
+            groundingChunks: [],
+            isFallbackMode: true,
+            errorCode: normalizedErr.errorCode,
+          });
+          return;
+        }
+      }
+
+      const rawText = (response?.text ?? '').trim();
+      const groundingChunks = response?.candidates?.[0]?.groundingMetadata?.groundingChunks as
+        | Array<{ maps?: { uri?: string; title?: string } }>
+        | undefined;
+
+      const services = parseServerMapsGroundingItems(
+        rawText,
+        groundingChunks,
+        cleanPlz,
+        cleanCategory
+      );
+
+      res.json({
+        plz: cleanPlz,
+        category: cleanCategory,
+        searchTerm: categoryMeta.searchTerm,
+        services,
+        groundingChunks: Array.isArray(groundingChunks) ? groundingChunks : [],
+      });
+    } catch (err: unknown) {
+      const normalizedErr = normalizeServerGeminiError(err);
+      res.status(200).json({
+        plz: '',
+        category: 'alltagshilfe',
+        searchTerm: 'Alltagshilfe Seniorenbetreuung',
+        services: [],
+        groundingChunks: [],
+        isFallbackMode: true,
+        errorCode: normalizedErr.errorCode,
       });
     }
   });

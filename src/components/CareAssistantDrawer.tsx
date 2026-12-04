@@ -30,7 +30,11 @@ import {
   getFollowUpSuggestedQuestions,
   getMilestoneSuggestedQuestions,
 } from '../utils/assistantLogic';
-import { sendCareChatMessage } from '../services/geminiService';
+import {
+  ClassifiedGeminiUiError,
+  classifyGeminiUiError,
+  sendCareChatMessage,
+} from '../services/geminiService';
 
 interface SpeechRecognitionEventLike {
   results: {
@@ -95,7 +99,8 @@ export const CareAssistantDrawer: React.FC<CareAssistantDrawerProps> = ({
   const [questionInput, setQuestionInput] = useState('');
   const [fallbackMessages, setFallbackMessages] = useState<AssistantMessage[]>([]);
   const [isLoading, setIsLoading] = useState(false);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<ClassifiedGeminiUiError | null>(null);
+  const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(null);
 
   // Web Speech API (Spracheingabe 'de-DE')
   const [speechSupported, setSpeechSupported] = useState(true);
@@ -151,14 +156,15 @@ export const CareAssistantDrawer: React.FC<CareAssistantDrawerProps> = ({
       window.speechSynthesis.cancel();
     }
     setSpeakingMessageId(null);
-    setErrorBanner(null);
+    setErrorState(null);
+    setLastFailedQuestion(null);
   }, [profile.id]);
 
   useEffect(() => {
     if (isOpen) {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [messages, isLoading, isOpen]);
+  }, [messages, isLoading, isOpen, errorState]);
 
   useEffect(() => {
     return () => {
@@ -188,7 +194,7 @@ export const CareAssistantDrawer: React.FC<CareAssistantDrawerProps> = ({
 
   const speakMessage = (message: AssistantMessage) => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      setErrorBanner('Ihr Browser unterstützt die Vorlese-Funktion (SpeechSynthesis) leider nicht.');
+      setSpeechNotice('Dein Browser unterstützt die Vorlese-Funktion (SpeechSynthesis) leider nicht.');
       return;
     }
 
@@ -240,13 +246,14 @@ export const CareAssistantDrawer: React.FC<CareAssistantDrawerProps> = ({
       setFallbackMessages([]);
     }
     setQuestionInput('');
-    setErrorBanner(null);
+    setErrorState(null);
+    setLastFailedQuestion(null);
     setSpeechNotice(null);
   };
 
   const handleToggleSpeechInput = () => {
     setSpeechNotice(null);
-    setErrorBanner(null);
+    setErrorState(null);
 
     const RecognitionCtor = getSpeechRecognitionConstructor();
     if (!RecognitionCtor) {
@@ -316,7 +323,10 @@ export const CareAssistantDrawer: React.FC<CareAssistantDrawerProps> = ({
     }
   };
 
-  const submitQuestion = async (rawQuestion: string) => {
+  const submitQuestion = async (
+    rawQuestion: string,
+    options?: { isRetry?: boolean }
+  ) => {
     const trimmed = rawQuestion.trim();
     if (!trimmed || isLoading) return;
 
@@ -330,17 +340,25 @@ export const CareAssistantDrawer: React.FC<CareAssistantDrawerProps> = ({
     }
 
     stopReadingAloud();
-    setErrorBanner(null);
+    setErrorState(null);
     setSpeechNotice(null);
 
-    const userMsg: AssistantMessage = {
-      id: `user_${Date.now()}`,
-      sender: 'user',
-      text: trimmed,
-      createdAtIso: new Date().toISOString(),
-    };
+    const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+    const isAlreadyLastUserBubble =
+      Boolean(options?.isRetry) &&
+      lastMsg?.sender === 'user' &&
+      lastMsg.text.trim() === trimmed;
 
-    appendMessageToCase(userMsg);
+    if (!isAlreadyLastUserBubble) {
+      const userMsg: AssistantMessage = {
+        id: `user_${Date.now()}`,
+        sender: 'user',
+        text: trimmed,
+        createdAtIso: new Date().toISOString(),
+      };
+      appendMessageToCase(userMsg);
+    }
+
     setQuestionInput('');
     setIsLoading(true);
 
@@ -350,7 +368,7 @@ export const CareAssistantDrawer: React.FC<CareAssistantDrawerProps> = ({
         profile,
         role,
         isMedicalDeviceZone,
-        history: messages,
+        history: messages.slice(-6),
         currentMilestoneId: currentStep.id,
         currentMilestoneTitle: currentStep.title,
         allMilestones: allMilestones.map((m) => ({
@@ -369,17 +387,15 @@ export const CareAssistantDrawer: React.FC<CareAssistantDrawerProps> = ({
         sources: Array.isArray(data.sources) ? data.sources : [],
       };
 
+      setLastFailedQuestion(null);
       appendMessageToCase(assistantMsg);
 
       if (autoReadAloud) {
         speakMessage(assistantMsg);
       }
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Unbekannter Fehler bei der Anfrage an den Pflege-Assistenten.';
-      setErrorBanner(msg);
+      setLastFailedQuestion(trimmed);
+      setErrorState(classifyGeminiUiError(err));
     } finally {
       setIsLoading(false);
     }
@@ -475,21 +491,21 @@ export const CareAssistantDrawer: React.FC<CareAssistantDrawerProps> = ({
           />
 
           <div className="relative z-10 w-full md:w-[540px] md:max-w-full max-h-[92vh] md:max-h-none md:h-full bg-[#F3EFE6] border-t md:border-t-0 md:border-l border-[#1C1917]/[0.07] rounded-t-2xl md:rounded-none flex flex-col overflow-hidden shadow-[0_2px_24px_rgba(28,25,23,0.08)]">
-            {/* 1. KOPFZEILE */}
-            <header className="bg-[#EAE4D7]/85 border-b border-[#1C1917]/[0.07] px-5 py-4 space-y-3 shrink-0">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-9 h-9 rounded-xl bg-[#FCFBF8] border border-[#1C1917]/[0.07] flex items-center justify-center text-[#1A3A34] shrink-0">
+            {/* 1. KOPFZEILE (Vollständig lesbarer Titel ohne Truncation + kompakte Aktions-Buttons) */}
+            <header className="bg-[#EAE4D7]/85 border-b border-[#1C1917]/[0.07] px-4 sm:px-5 py-4 space-y-3 shrink-0">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-[#FCFBF8] border border-[#1C1917]/[0.07] flex items-center justify-center text-[#1A3A34] shrink-0 mt-0.5">
                     <Compass className="w-4 h-4" strokeWidth={1.6} />
                   </div>
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <h2
                       id="care-assistant-title"
-                      className="font-display text-lg font-medium text-[#1C1917] tracking-[-0.02em] truncate"
+                      className="font-display text-base sm:text-lg font-medium text-[#1C1917] tracking-[-0.02em] leading-snug"
                     >
                       Persönliche Rückfrage
                     </h2>
-                    <p className="text-xs text-[#57534E] truncate">
+                    <p className="text-xs text-[#57534E] leading-snug break-words mt-0.5">
                       Fall: {profile.displayLabel || profile.name} · SGB XI · {kassenCfg.assessorBody}
                     </p>
                   </div>
@@ -500,10 +516,11 @@ export const CareAssistantDrawer: React.FC<CareAssistantDrawerProps> = ({
                     type="button"
                     onClick={handleStartNewConversation}
                     title="Gesprächsverlauf für diesen Fall zurücksetzen"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#FCFBF8] hover:bg-[#FCFBF8]/80 border border-[#1C1917]/[0.07] text-xs font-medium text-[#1C1917] cursor-pointer"
+                    aria-label="Neues Gespräch starten"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-[#FCFBF8] hover:bg-[#FCFBF8]/80 border border-[#1C1917]/[0.07] text-xs font-medium text-[#1C1917] cursor-pointer transition-colors"
                   >
-                    <RotateCcw className="w-3.5 h-3.5 text-[#1A3A34]" strokeWidth={1.6} />
-                    <span>Neues Gespräch</span>
+                    <RotateCcw className="w-3.5 h-3.5 text-[#1A3A34] shrink-0" strokeWidth={1.6} />
+                    <span>Neu</span>
                   </button>
 
                   <button
@@ -512,11 +529,11 @@ export const CareAssistantDrawer: React.FC<CareAssistantDrawerProps> = ({
                       stopReadingAloud();
                       setIsOpen(false);
                     }}
-                    aria-label="Pflege-Assistent schließen"
-                    className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl bg-[#FCFBF8] hover:bg-[#FCFBF8]/80 border border-[#1C1917]/[0.07] text-xs font-medium text-[#1C1917] cursor-pointer"
+                    aria-label="Schließen"
+                    title="Schließen"
+                    className="p-2 rounded-xl bg-[#FCFBF8] hover:bg-[#FCFBF8]/80 border border-[#1C1917]/[0.07] text-[#1C1917] inline-flex items-center justify-center cursor-pointer transition-colors"
                   >
-                    <X className="w-4 h-4" strokeWidth={1.6} />
-                    <span className="hidden sm:inline">Schließen</span>
+                    <X className="w-4 h-4" strokeWidth={1.8} />
                   </button>
                 </div>
               </div>
@@ -745,16 +762,39 @@ export const CareAssistantDrawer: React.FC<CareAssistantDrawerProps> = ({
                 </div>
               )}
 
-              {errorBanner && (
+              {errorState && (
                 <div
                   role="alert"
-                  className="bg-[#FBF3E4] rounded-2xl p-4 flex items-start gap-2.5 text-xs sm:text-sm text-[#9A5B13]"
+                  data-testid="assistant-error-card"
+                  className="bg-[#FCFBF8] border border-[#C2593F]/35 rounded-2xl p-5 shadow-[0_2px_14px_rgba(28,25,23,0.04)] space-y-3"
                 >
-                  <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" strokeWidth={1.6} />
-                  <div>
-                    <strong className="font-semibold block">Hinweis zur Anfrage:</strong>
-                    <span>{errorBanner}</span>
+                  <div className="flex items-start gap-3">
+                    <div className="w-8 h-8 rounded-xl bg-[#FBF3E4] text-[#C2593F] flex items-center justify-center shrink-0 mt-0.5">
+                      <AlertCircle className="w-4 h-4" strokeWidth={1.7} />
+                    </div>
+                    <div className="space-y-1.5 min-w-0 flex-1">
+                      <h3 className="font-display text-base sm:text-lg font-medium text-[#1C1917] tracking-[-0.01em]">
+                        {errorState.title}
+                      </h3>
+                      <p className="text-xs sm:text-sm text-[#57534E] leading-relaxed">
+                        {errorState.message}
+                      </p>
+                    </div>
                   </div>
+
+                  {lastFailedQuestion && (
+                    <div className="pt-1 flex justify-end">
+                      <button
+                        type="button"
+                        disabled={isLoading}
+                        onClick={() => submitQuestion(lastFailedQuestion, { isRetry: true })}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#C2593F] hover:bg-[#A84A32] disabled:opacity-50 text-[#FCFBF8] text-xs sm:text-sm font-medium cursor-pointer transition-colors"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.7} />
+                        <span>Frage erneut senden</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 

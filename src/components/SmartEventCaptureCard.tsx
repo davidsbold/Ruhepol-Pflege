@@ -25,7 +25,10 @@ import {
   mapModuleNumberToNbaMeta,
   undoSmartCaptureBatch,
 } from '../utils/assistantLogic';
-import { parseAndSortCareEvent } from '../services/geminiService';
+import {
+  classifyGeminiUiError,
+  parseAndSortCareEvent,
+} from '../services/geminiService';
 import { ActiveModuleTab } from './DashboardView';
 
 interface SpeechRecognitionAlternativeLike {
@@ -221,11 +224,8 @@ export const SmartEventCaptureCard: React.FC<SmartEventCaptureCardProps> = ({
       setLastAppliedBatch(appliedBatch);
       setEventText('');
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Unbekannter Fehler bei der automatischen Ereignis-Einsortierung.';
-      setErrorMessage(msg);
+      const classified = classifyGeminiUiError(err);
+      setErrorMessage(`${classified.title}: ${classified.message}`);
     } finally {
       setIsAnalyzing(false);
     }

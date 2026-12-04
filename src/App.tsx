@@ -931,6 +931,7 @@ export default function App() {
               coCaregiverViewMode={coCaregiverViewMode}
               onUpdateProfile={handleUpdateActiveProfile}
               onBackToDashboard={() => handleNavigateModule('dashboard')}
+              onNavigateToFolder={handleNavigateToFolder}
             />
           )}
 
